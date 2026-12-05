@@ -173,8 +173,21 @@ projects that do not activate renv.
 
 ### Nix toolchain
 
-The `Nix` feature installs Alpine's Nix package and runs it in single-user mode: no daemon and no root. The
-package's multi-user build users are created by `apk` but left unused. Enable it per run or in a profile:
+The `Nix` feature installs a static Nix binary built from nixpkgs (`nixStatic`) into `/usr/local/bin`, not
+Alpine's `nix` package. Keeping Nix outside `/nix` leaves the mount point free for the persistent store, and
+the static binary does not depend on Alpine's nix/lowdown packaging. Nix runs in single-user mode: no daemon
+and no root.
+
+The flake package sets `OPENCODE_SANDBOX_NIX_STATIC` automatically. If you run a cargo-built binary, point it
+at a static Nix binary before enabling the feature:
+
+```sh
+nix build nixpkgs#nixStatic
+export OPENCODE_SANDBOX_NIX_STATIC="$PWD/result/bin/nix"
+```
+
+The static Nix version follows the `nixpkgs` pin used to build the CLI; update it with `nix flake update`.
+Enable the feature per run or in a profile:
 
 ```sh
 opencode-sandbox --feature Nix

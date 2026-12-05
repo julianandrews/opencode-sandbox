@@ -25,10 +25,21 @@
 
           # The CLI shells out to `podman`; a user-service PATH is minimal, so
           # pin the client into the wrapper rather than relying on the host
-          # environment.
+          # environment. The Nix feature also needs a static Nix binary to copy
+          # into the image build context; the wrapper points the CLI at the one
+          # installed alongside it below.
           postInstall = ''
             wrapProgram $out/bin/opencode-sandbox \
-              --prefix PATH : ${pkgs.lib.makeBinPath [ pkgs.podman ]}
+              --prefix PATH : ${pkgs.lib.makeBinPath [ pkgs.podman ]} \
+              --set OPENCODE_SANDBOX_NIX_STATIC $out/share/opencode-sandbox/nix
+          '';
+
+          # Install after fixupPhase so the prebuilt static Nix binary is copied
+          # verbatim instead of being stripped or patched as part of the Rust
+          # package. Keeping Nix in /usr/local/bin leaves /nix free for the
+          # sandbox's persistent store mount.
+          postFixup = ''
+            install -Dm755 ${pkgs.nixStatic}/bin/nix $out/share/opencode-sandbox/nix
           '';
 
           meta = {

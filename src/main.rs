@@ -594,6 +594,45 @@ fn ensure_image(name: &str, features: &[Feature], base_image: &str) -> Result<()
 }
 
 const USER_ID_LABEL: &str = "org.opencode-sandbox.user-ids";
+const NIX_STATIC_ENV: &str = "OPENCODE_SANDBOX_NIX_STATIC";
+
+/// Locate the static Nix binary the CLI copies into Nix-enabled image builds.
+fn nix_static_path_from(value: Option<std::ffi::OsString>) -> Result<PathBuf> {
+    let path = value.map(PathBuf::from).ok_or_else(|| {
+        anyhow!(
+            "the Nix feature needs a static Nix binary; install opencode-sandbox via Nix \
+             (which sets {NIX_STATIC_ENV}) or set {NIX_STATIC_ENV} to a static nix binary"
+        )
+    })?;
+    if !path.is_file() {
+        return Err(anyhow!(
+            "{NIX_STATIC_ENV} points to '{}', which is not a file",
+            path.display()
+        ));
+    }
+    Ok(path)
+}
+
+fn nix_static_path() -> Result<PathBuf> {
+    nix_static_path_from(std::env::var_os(NIX_STATIC_ENV))
+}
+
+/// Insert the COPY for the static Nix binary immediately before the Nix layer.
+/// The binary is only staged into the build context for Nix-enabled variants;
+/// the embedded Containerfile stays valid for all other variants.
+fn insert_nix_static_copy(containerfile: &str) -> Result<String> {
+    let marker = "ARG INCLUDE_NIX\n";
+    if !containerfile.contains(marker) {
+        return Err(anyhow!(
+            "Containerfile is missing the ARG INCLUDE_NIX marker needed for the Nix feature"
+        ));
+    }
+    Ok(containerfile.replacen(
+        marker,
+        &format!("COPY nix /usr/local/bin/nix\n\n{marker}"),
+        1,
+    ))
+}
 
 /// The `USER_ID:USER_GID` baked into the image, read from its label. `None`
 /// when the image or label is absent (an image predating the label, or a
@@ -630,7 +669,18 @@ fn build_variant(features: &[Feature], tag: &str, base_image: &str, pull: bool) 
     let has_nix = features.contains(&Feature::Nix);
     let tmp = tempfile::tempdir()?;
     let df = tmp.path().join("Containerfile");
-    std::fs::write(&df, include_str!("../sandbox/Containerfile"))?;
+    let mut containerfile = include_str!("../sandbox/Containerfile").to_string();
+    if has_nix {
+        let nix_static = nix_static_path()?;
+        fs::copy(&nix_static, tmp.path().join("nix")).with_context(|| {
+            format!(
+                "failed to copy static Nix binary from '{}' into the build context",
+                nix_static.display()
+            )
+        })?;
+        containerfile = insert_nix_static_copy(&containerfile)?;
+    }
+    fs::write(&df, containerfile)?;
     let mut cmd = podman::command();
     cmd.args(["build", "-t", tag]);
     if pull {
@@ -805,12 +855,14 @@ mod tests {
         })
     }
 
-    /// The Nix feature contract. Alpine's package is built for a multi-user
-    /// install; the sandbox runs single-user, so the packaged nix.conf must be
-    /// replaced (no nixbld build users, no per-build sandbox). Toggling Nix
-    /// must not invalidate the R/Rust layers, so the ARG sits immediately
-    /// before its only consumer. The build ends with a smoke test so a broken
-    /// install fails the image build instead of the first agent session.
+    /// The Nix feature contract. The CLI copies a static Nix binary built from
+    /// nixpkgs (`nixStatic`) into the build context; the image installs it in
+    /// /usr/local/bin so /nix stays free for the persistent store. Nix runs
+    /// single-user, so the default nix.conf must be replaced (no nixbld build
+    /// users, no per-build sandbox). Toggling Nix must not invalidate the
+    /// R/Rust layers, so the ARG sits immediately before its only consumer.
+    /// The build ends with smoke tests so a broken install fails the image
+    /// build instead of the first agent session.
     fn check_nix(containerfile: &str) -> Result<(), String> {
         let (global, build) = containerfile
             .split_once("FROM ${BASE_IMAGE}")
@@ -848,12 +900,19 @@ mod tests {
         let run_block = run_block.join("\n");
 
         if !run_block.contains(r#"if [ "$INCLUDE_NIX" = "true" ]"#) {
-            return Err("the nix package install must be gated on INCLUDE_NIX".into());
+            return Err("the Nix layer must be gated on INCLUDE_NIX".into());
         }
-        if !apk_add_has_package(&run_block, "nix") {
-            return Err("the Nix layer must install the nix package".into());
+        if apk_add_has_package(&run_block, "nix") {
+            return Err(
+                "the Nix layer must use the static binary, not Alpine's nix package".into(),
+            );
         }
         for token in [
+            "test -x /usr/local/bin/nix",
+            "chmod 0755 /usr/local/bin/nix",
+            "ln -sf nix",
+            "nix-store",
+            "nix-collect-garbage",
             "mkdir -p /nix",
             "experimental-features = nix-command flakes",
             "sandbox = false",
@@ -861,6 +920,8 @@ mod tests {
             "max-jobs = auto",
             "nix --version",
             "nix config show",
+            "nix help-stores",
+            "nix-collect-garbage --version",
         ] {
             if !run_block.contains(token) {
                 return Err(format!("the Nix layer must contain `{token}`"));
@@ -993,6 +1054,56 @@ mod tests {
     }
 
     #[test]
+    fn nix_static_copy_is_inserted_before_the_nix_layer() {
+        let rendered = insert_nix_static_copy(include_str!("../sandbox/Containerfile")).unwrap();
+        assert_eq!(
+            rendered
+                .lines()
+                .filter(|l| l.trim() == "COPY nix /usr/local/bin/nix")
+                .count(),
+            1
+        );
+
+        let copy_line = rendered
+            .lines()
+            .position(|l| l.trim() == "COPY nix /usr/local/bin/nix")
+            .unwrap();
+        let arg_line = rendered
+            .lines()
+            .position(|l| l.trim() == "ARG INCLUDE_NIX")
+            .unwrap();
+        assert!(
+            copy_line < arg_line,
+            "the COPY must come before its consumer"
+        );
+        assert!(
+            rendered
+                .lines()
+                .nth(arg_line + 1)
+                .is_some_and(|l| l.contains(r#"RUN if [ "$INCLUDE_NIX" = "true" ]"#)),
+            "ARG INCLUDE_NIX must stay immediately before the Nix RUN"
+        );
+
+        check_nix(&rendered).unwrap();
+        assert!(insert_nix_static_copy("FROM x\n").is_err());
+    }
+
+    #[test]
+    fn nix_static_path_requires_an_existing_file() {
+        let err = nix_static_path_from(None).unwrap_err().to_string();
+        assert!(err.contains(NIX_STATIC_ENV));
+
+        let err = nix_static_path_from(Some("/definitely/not/here".into()))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("not a file"));
+
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let path = nix_static_path_from(Some(file.path().as_os_str().to_owned())).unwrap();
+        assert_eq!(path.as_path(), file.path());
+    }
+
+    #[test]
     fn nix_contract_detects_regressions() {
         let original = include_str!("../sandbox/Containerfile");
         let mutations: Vec<(&str, String)> = vec![
@@ -1005,8 +1116,19 @@ mod tests {
                 original.replace("ARG INCLUDE_NIX=false\n", ""),
             ),
             (
-                "nix package removed",
-                original.replace("apk add --no-cache nix", "apk add --no-cache nix-bin"),
+                "static binary check removed",
+                original.replace("test -x /usr/local/bin/nix", "true"),
+            ),
+            (
+                "Alpine nix package reintroduced",
+                original.replace(
+                    "apk add --no-cache ca-certificates",
+                    "apk add --no-cache ca-certificates nix",
+                ),
+            ),
+            (
+                "legacy command symlink removed",
+                original.replace("ln -sf nix", "true"),
             ),
             (
                 "sandbox enabled",
@@ -1019,6 +1141,10 @@ mod tests {
             (
                 "smoke test removed",
                 original.replace("nix --version", "true"),
+            ),
+            (
+                "help-stores smoke test removed",
+                original.replace("nix help-stores", "true"),
             ),
             (
                 "store mount target removed",

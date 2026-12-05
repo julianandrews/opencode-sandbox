@@ -76,9 +76,13 @@ RUN apk add --no-cache openssl openssh-client py3-paramiko && \
     ssh -V && \
     python3 -c 'import paramiko'
 
-# Nix is opt-in. Alpine's package is built for a multi-user install with a
-# daemon and nixbld build users; the sandbox runs single-user as the host UID,
-# so replace its nix.conf with single-user settings. `sandbox = false` avoids
+# Nix is opt-in. The CLI copies a static Nix binary built from nixpkgs
+# (`pkgs.nixStatic`) into the build context for Nix variants and inserts
+# `COPY nix /usr/local/bin/nix` immediately before this ARG. Installing Nix
+# outside /nix leaves the mount point free for the persistent store, and a
+# static binary does not depend on Alpine's nix/lowdown packaging. Nix runs
+# single-user as the host UID: no daemon and no nixbld build users, so replace
+# the default nix.conf with single-user settings. `sandbox = false` avoids
 # requiring nested user/mount namespaces inside the rootless container; builds
 # still run as the unprivileged container user, with the container as the trust
 # boundary. The store itself is bind-mounted from the host at run time (see
@@ -88,7 +92,16 @@ RUN apk add --no-cache openssl openssh-client py3-paramiko && \
 # toggling Nix does not invalidate the expensive R/Rust or extra-tools layers.
 ARG INCLUDE_NIX
 RUN if [ "$INCLUDE_NIX" = "true" ]; then \
-        apk add --no-cache nix ca-certificates && \
+        apk add --no-cache ca-certificates && \
+        if ! test -x /usr/local/bin/nix; then \
+            echo "Error: static Nix binary missing; build via opencode-sandbox or add COPY nix /usr/local/bin/nix" >&2; \
+            exit 1; \
+        fi && \
+        chmod 0755 /usr/local/bin/nix && \
+        for cmd in nix-store nix-build nix-shell nix-env nix-collect-garbage \
+                   nix-hash nix-instantiate nix-prefetch-url nix-channel; do \
+            ln -sf nix "/usr/local/bin/$cmd"; \
+        done && \
         mkdir -p /nix /opencode/cache/nix /opencode/state/nix && \
         printf '%s\n' \
             'experimental-features = nix-command flakes' \
@@ -97,7 +110,9 @@ RUN if [ "$INCLUDE_NIX" = "true" ]; then \
             'max-jobs = auto' \
             > /etc/nix/nix.conf && \
         nix --version && \
-        nix config show >/dev/null; \
+        nix config show >/dev/null && \
+        nix help-stores >/dev/null && \
+        nix-collect-garbage --version >/dev/null; \
     fi
 
 # Create a passwd entry matching the host UID/GID the container runs as
