@@ -103,6 +103,7 @@ RUN if [ "$INCLUDE_NIX" = "true" ]; then \
             ln -sf nix "/usr/local/bin/$cmd"; \
         done && \
         mkdir -p /nix /opencode/cache/nix /opencode/state/nix && \
+        mkdir -p /etc/nix && \
         printf '%s\n' \
             'experimental-features = nix-command flakes' \
             'sandbox = false' \

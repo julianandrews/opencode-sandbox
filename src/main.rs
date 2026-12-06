@@ -914,6 +914,7 @@ mod tests {
             "nix-store",
             "nix-collect-garbage",
             "mkdir -p /nix",
+            "mkdir -p /etc/nix",
             "experimental-features = nix-command flakes",
             "sandbox = false",
             "build-users-group =",
@@ -1149,6 +1150,10 @@ mod tests {
             (
                 "store mount target removed",
                 original.replace("mkdir -p /nix ", "mkdir -p "),
+            ),
+            (
+                "nix config directory creation removed",
+                original.replace("mkdir -p /etc/nix", "true"),
             ),
         ];
 
